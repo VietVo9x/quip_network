@@ -6,6 +6,7 @@ import QuipNetworkTask from './quip-network/QuipNetworkTask.js';
 import QuipRefTask from './quip-network/QuipRefTask.js';
 import QuipPostTask from './quip-network/QuipPostTask.js';
 import GitHubSignupTask from './github-signup/GitHubSignupTask.js';
+import QuipLockerTask from './quip-locker/QuipLockerTask.js';
 
 /**
  * Task Registry.
@@ -26,6 +27,7 @@ register(QuipNetworkTask);
 register(QuipRefTask);
 register(QuipPostTask);
 register(GitHubSignupTask);
+register(QuipLockerTask);
 
 // ==================== Public API ====================
 

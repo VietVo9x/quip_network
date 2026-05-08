@@ -2,7 +2,7 @@
   "gpm": {
     "apiBase": "http://127.0.0.1:19995",
     "apiVersion": "v3",
-    "groupId": 11
+    "groupId": 49
   },
   "execution": {
     "maxConcurrent": 5,
