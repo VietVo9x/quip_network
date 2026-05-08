@@ -111,31 +111,41 @@ export default class QuipLockerTask extends BaseTask {
       logger.info('Connect Wallet not found — wallet already connected');
     }
 
-    // Step 6: Chờ form email/desc xuất hiện rồi mới nhập
+    // Step 6 & 7: Kiểm tra trang đang ở bước nào sau khi connect ví
     const desc = randomStr(10 + Math.floor(Math.random() * 3)); // 10–12 ký tự
-    logger.info('Waiting for email input to appear...');
-    const emailReady = await this._waitForEmailInput(driver, 15000);
-    if (!emailReady) {
-      logger.warn('Email input not appeared after 15s — trying anyway');
+
+    // Nếu "Sign and Inscribe" đã xuất hiện → bỏ qua form email/desc
+    const signBtnEarly = await this._findOptional(driver,
+      By.xpath('//button[contains(., "Sign and Inscribe the Genesis Block")]'), 4000);
+
+    if (signBtnEarly) {
+      logger.info('"Sign and Inscribe" already visible — skipping email/desc form');
+    } else {
+      // Chờ form email/desc xuất hiện rồi nhập
+      logger.info('Waiting for email input to appear...');
+      const emailReady = await this._waitForEmailInput(driver, 15000);
+      if (!emailReady) {
+        logger.warn('Email input not appeared after 15s — trying anyway');
+      }
+
+      logger.info(`Filling email="${email}" desc="${desc}"`);
+      await this._fillInput(driver, 'email', email);
+      await sleep(500);
+      await this._fillInput(driver, 'desc', desc);
+      await sleep(1000);
+
+      // Chờ "Inscribe the Genesis Block Without Signing" → click
+      logger.info('Waiting for "Inscribe the Genesis Block Without Signing" button...');
+      const inscribeNoSignBtn = await this._findOptional(driver,
+        By.xpath('//button[@type="submit" and contains(., "Inscribe the Genesis Block Without Signing")]'), 15000);
+
+      if (!inscribeNoSignBtn) {
+        logger.warn('"Inscribe the Genesis Block Without Signing" not found');
+        return { success: false, error: 'Inscribe Without Signing button not found' };
+      }
+      await driver.executeScript('arguments[0].click();', inscribeNoSignBtn);
+      logger.info('Clicked "Inscribe the Genesis Block Without Signing"');
     }
-
-    logger.info(`Filling email="${email}" desc="${desc}"`);
-    await this._fillInput(driver, 'email', email);
-    await sleep(500);
-    await this._fillInput(driver, 'desc', desc);
-    await sleep(1000);
-
-    // Step 7: Chờ "Inscribe the Genesis Block Without Signing" → click
-    logger.info('Waiting for "Inscribe the Genesis Block Without Signing" button...');
-    const inscribeNoSignBtn = await this._findOptional(driver,
-      By.xpath('//button[@type="submit" and contains(., "Inscribe the Genesis Block Without Signing")]'), 15000);
-
-    if (!inscribeNoSignBtn) {
-      logger.warn('"Inscribe the Genesis Block Without Signing" not found');
-      return { success: false, error: 'Inscribe Without Signing button not found' };
-    }
-    await driver.executeScript('arguments[0].click();', inscribeNoSignBtn);
-    logger.info('Clicked "Inscribe the Genesis Block Without Signing"');
 
     // Step 8: Sign and Inscribe + retry tối đa 2 lần F5
     let signed = false;
