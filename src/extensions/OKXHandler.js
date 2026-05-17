@@ -45,6 +45,13 @@ export default class OKXHandler extends BaseWalletHandler {
       await sleep(3000);
     }
 
+    // Nếu đã unlock (redirect sang dashboard), bỏ qua
+    const afterUrl = await this.driver.getCurrentUrl();
+    if (!afterUrl.includes('#/unlock')) {
+      this.log.info('OKX Wallet already unlocked — skipping password input');
+      return;
+    }
+
     const passwordInput = await this._waitForElement(LOCATORS.passwordInput);
     await this.driver.executeScript('arguments[0].scrollIntoView({ block: "center" });', passwordInput);
     await passwordInput.clear();

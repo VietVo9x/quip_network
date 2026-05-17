@@ -2,7 +2,29 @@
   "permissions": {
     "allow": [
       "Bash(node --input-type=module -e \":*)",
-      "Bash(node index.js --task github-signup --profiles A0004 --group quip -c 1)"
+      "Bash(node index.js --task github-signup --profiles A0004 --group quip -c 1)",
+      "Bash(node index.js --task quip-post --range A0001-A0400)",
+      "Bash(node index.js --task quip-network --range A0001-A0400)",
+      "Bash(Get-Content \"C:\\\\Users\\\\ADMIN\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\E--thong-tin-du-an-quip-quip-network\\\\6acc520c-d8a0-4416-9ba8-03f85e39721d\\\\tasks\\\\bixkjaco8.output\")",
+      "Bash(Select-Object -Last 100)",
+      "Bash(node index.js --task quip-post --range A0001-A0400 -c 7)",
+      "Bash(node index.js --task quip-network --range A0001-A0400 -c 8)",
+      "Bash(Get-Content \"C:\\\\Users\\\\ADMIN\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\E--thong-tin-du-an-quip-quip-network\\\\8f857c56-5d01-4377-ab2b-bf1cb130e797\\\\tasks\\\\bba7f0x19.output\" -Wait -Tail 50)",
+      "Bash(Select-String -Pattern \".\")",
+      "Bash(powershell -ExecutionPolicy Bypass -File run-quipnetwork.ps1)",
+      "Bash(powershell -Command \"Get-Content 'C:\\\\Users\\\\ADMIN\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\E--thong-tin-du-an-quip-quip-network\\\\89e33f82-cf9d-4e87-a060-1bdf7810f22f\\\\tasks\\\\bx1nea9k0.output' -Tail 80\")",
+      "Bash(node index.js --task quip-network --profiles A0001 -c 1)",
+      "Bash(node --input-type=module --eval \"import './src/tasks/quip-network/QuipNetworkTask.js'\")",
+      "Bash(node index.js --task quip-network --profiles A0051 -c 1)",
+      "Bash(node index.js --task quip-network --group incentiv --exclude A0051 -c 5)",
+      "Bash(node -e ' *)",
+      "Bash(python3 -c \"import sys,json; d=json.load\\(sys.stdin\\); print\\(json.dumps\\(d.get\\('mcpServers',{}\\), indent=2\\)\\)\")",
+      "Bash(curl *)",
+      "Bash(npx @playwright/mcp@latest --version)",
+      "Bash(npx @playwright/mcp@latest --help)",
+      "Bash(timeout 5 npx @playwright/mcp@latest --cdp-endpoint http://127.0.0.1:62901)",
+      "Bash(node --input-type=module -e ' *)",
+      "Bash(git add *)"
     ]
   },
   "enableAllProjectMcpServers": true,

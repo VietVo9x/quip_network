@@ -7,6 +7,7 @@ import QuipRefTask from './quip-network/QuipRefTask.js';
 import QuipPostTask from './quip-network/QuipPostTask.js';
 import GitHubSignupTask from './github-signup/GitHubSignupTask.js';
 import QuipLockerTask from './quip-locker/QuipLockerTask.js';
+import ConcreteCheckinTask from './concrete-checkin/ConcreteCheckinTask.js';
 
 /**
  * Task Registry.
@@ -28,6 +29,7 @@ register(QuipRefTask);
 register(QuipPostTask);
 register(GitHubSignupTask);
 register(QuipLockerTask);
+register(ConcreteCheckinTask);
 
 // ==================== Public API ====================
 

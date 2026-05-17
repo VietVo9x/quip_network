@@ -53,8 +53,8 @@ export default class QuipLockerTask extends BaseTask {
       By.xpath('//a[@label="Sign Inscription"]'), 10000);
 
     if (!signBtn) {
-      logger.warn('Sign Inscription button not found');
-      return { success: false, error: 'Sign Inscription button not found' };
+      logger.info('Sign Inscription button not found — skipping profile');
+      return { success: true, data: { skipped: true } };
     }
 
     // Step 4: Click Sign Inscription → mở tab 2

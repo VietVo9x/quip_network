@@ -20,6 +20,7 @@ program
   .option('-p, --profiles <names>', 'Run specific profiles (comma-separated)')
   .option('-r, --range <range>', 'Run profile range (e.g. A0001-A0020)')
   .option('-c, --concurrent <number>', 'Max concurrent profiles', parseInt)
+  .option('--exclude <profiles>', 'Exclude specific profiles (comma-separated)')
   .option('--resume', 'Resume failed accounts from last run')
   .option('--list-tasks', 'List available tasks')
   .option('--driver <type>', 'Browser driver: selenium or puppeteer');
@@ -87,6 +88,12 @@ async function main() {
     accounts = dataStore.filterByProfiles(accounts, names);
   } else if (opts.range) {
     accounts = dataStore.filterByRange(accounts, opts.range);
+  }
+
+  if (opts.exclude) {
+    const excluded = opts.exclude.split(',').map((s) => s.trim());
+    accounts = accounts.filter(a => !excluded.includes(a.profileName?.trim()));
+    log.info(`Excluded ${excluded.length} profile(s): ${excluded.join(', ')} → ${accounts.length} remaining`);
   }
 
   if (opts.resume) {

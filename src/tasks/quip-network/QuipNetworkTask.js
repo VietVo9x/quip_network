@@ -1,100 +1,272 @@
 import { By, until } from 'selenium-webdriver';
 import BaseTask from '../BaseTask.js';
+import DataStore from '../../services/DataStore.js';
 import { sleep } from '../../utils/humanBehavior.js';
+import QuipPostTask from './QuipPostTask.js';
 
 const getWebsiteUrl = (account) =>
   account?.quip_url || process.env.QUIP_REFERRAL_URL || 'https://quest.quip.network/airdrop';
 
 /**
- * Flow verified qua Playwright MCP inspect GPM browser (2026-03-28):
- *
- * CONNECT WALLET (OKX / MetaMask):
- * 1. Unlock wallet (OKX or MetaMask depending on account config)
- * 2. Navigate to quest.quip.network/airdrop
- * 3. Click "Connect Wallet" / "Connect" (responsive text)
- * 4. Modal "Sign in" → Click "Connect with Ethereum" (data-testid="ConnectButton")
- * 5. Modal "Log in or sign up" (Dynamic.xyz) → wallet list in Shadow DOM
- * 6. Wallet popup → Connect → then Sign message popup → Confirm
- * 7. Wallet connected → quests unlock
- *
- * CONNECT X (Twitter):
- * 8. Click "Connect X" button (appears after wallet connected)
- * 9. Redirect to x.com/i/oauth2/authorize (X OAuth2)
- * 10. Click "Authorize app" on X page
- * 11. Redirect back to Quip → X connected → 25 points
- *
- * NOTE: X account must be logged in on the GPM browser profile beforehand.
+ * Merged flow (QuipNetwork + QuipLocker + QuipPost + QuipRef):
+ * 1. Unlock wallet → vào Quip → connect wallet nếu chưa
+ * 2. Lấy referral link → lưu Excel (QuipRef)
+ * 3. Nếu có nút "Connect X" → báo lỗi x_not_connected, dừng
+ * 4. Sign Inscription trên quip.locker (QuipLocker)
+ * 5. Inscribe & Share: account.quip.network/inscribe → Share X → post → submit Quip
+ * 6. Follow tất cả "Go to Account" (suspend → logout, follow → claim)
+ * 7. Check in
+ * 8. Post tweet hàng ngày (QuipPost)
  */
 
 const LOCATORS = {
   connectWithEthereum: By.css('[data-testid="ConnectButton"]'),
   connectWithEthereumFallback: By.xpath('//button[contains(.,"Connect with Ethereum")]'),
   connectXButton: By.xpath('//button[contains(text(),"Connect X")]'),
-  authorizeAppButton: By.xpath('//button[contains(.,"Authorize app")]'),
   goToAccountLink: By.xpath('//a[contains(.,"Go to Account")]'),
   followButton: By.xpath('(//button[.//span[text()="Follow"]])[1]'),
   claimButton: By.xpath('(//span[text()="Claim"])[1]'),
 };
 
+function randomStr(len) {
+  const chars = 'abcdefghijklmnopqrstuvwxyz';
+  let s = '';
+  for (let i = 0; i < len; i++) s += chars[Math.floor(Math.random() * chars.length)];
+  return s;
+}
+
+const FIND_BTN_IN_SHADOW = `
+  function findBtn(text, root) {
+    for (const el of root.querySelectorAll('*')) {
+      if (el.tagName && el.tagName.toLowerCase() === 'button' && el.innerText && el.innerText.includes(text)) return el;
+      if (el.shadowRoot) { const found = findBtn(text, el.shadowRoot); if (found) return found; }
+    }
+    return null;
+  }
+`;
+
 export default class QuipNetworkTask extends BaseTask {
   static taskName = 'quip-network';
-  static description = 'Quip Network — connect wallet + connect X (Twitter)';
+  static description = 'Quip Network — ref link + locker + inscribe + follow + checkin + post';
 
   async execute(driver, account, { logger, wallet, config }) {
     const walletPassword = account.wallet_password || '';
     const walletType = (account.wallet_type || config.wallet?.type || 'metamask').toLowerCase();
+    const quipUrl = getWebsiteUrl(account);
 
-    // Step 1: Unlock MetaMask
+    // Step 1: Unlock wallet
     logger.info(`Unlocking wallet (${walletType})...`);
     await wallet.unlock(walletPassword);
 
     // Step 2: Navigate to Quip
-    logger.info(`Navigating to ${getWebsiteUrl(account)}`);
-    await driver.get(getWebsiteUrl(account));
+    logger.info(`Navigating to ${quipUrl}`);
+    await driver.get(quipUrl);
     await sleep(5000);
-
-    // Update mainHandle to the Quip tab (unlock may have changed active tab)
     wallet.mainHandle = await driver.getWindowHandle();
-    logger.info(`Main handle set to Quip tab: ${wallet.mainHandle.substring(0, 8)}`);
 
-    // Step 3: Check if wallet already connected
-    const needsConnect = await this._hasConnectButton(driver);
-
-    if (needsConnect) {
+    // Step 3: Connect wallet if needed
+    if (await this._hasConnectButton(driver)) {
       await this._connectWallet(driver, logger, wallet, walletPassword, walletType);
+      await driver.get(quipUrl);
+      await sleep(4000);
+      wallet.mainHandle = await driver.getWindowHandle();
     } else {
-      logger.info('Wallet already connected — skipping wallet connect');
+      logger.info('Wallet already connected');
     }
 
-    // Check if "Go to Account" already visible → X already connected, skip Connect X
-    const alreadyConnectedX = await this._findOptional(driver, LOCATORS.goToAccountLink, 3000);
-    if (alreadyConnectedX) {
-      logger.info('Go to Account found — X already connected, skipping Connect X');
-    } else {
-      // Step 4: Connect X (Twitter)
-      await this._connectX(driver, logger);
+    const results = {};
+
+    // Step 4: Lấy referral link → lưu Excel
+    results.refLink = await this._getRefLink(driver, logger, account, config);
+    await driver.get(quipUrl);
+    await sleep(3000);
+    wallet.mainHandle = await driver.getWindowHandle();
+
+    // Step 5: Nếu có nút "Connect X" → X chưa connect → báo lỗi, dừng
+    const connectXBtn = await this._findOptional(driver, LOCATORS.connectXButton, 5000);
+    if (connectXBtn) {
+      logger.warn('[X] Chưa connect X — bỏ qua account này');
+      return { success: false, data: { ...results, error: 'x_not_connected' } };
+    }
+    logger.info('X đã kết nối — tiếp tục');
+
+    // Step 6: Sign Inscription trên quip.locker
+    results.lockerSigned = await this._signLocker(driver, logger, wallet, account);
+    await driver.get(quipUrl);
+    await sleep(3000);
+    wallet.mainHandle = await driver.getWindowHandle();
+
+    // Step 7: Inscribe & Share
+    results.inscribeShare = await this._inscribeAndShare(driver, logger, wallet, quipUrl);
+    await driver.get(quipUrl);
+    await sleep(3000);
+    wallet.mainHandle = await driver.getWindowHandle();
+
+    // Step 8: Follow tất cả "Go to Account"
+    results.followsDone = await this._doAllFollowQuests(driver, logger, quipUrl);
+    await driver.get(quipUrl);
+    await sleep(3000);
+    wallet.mainHandle = await driver.getWindowHandle();
+
+    // Step 9: Check in
+    results.checkedIn = await this._checkin(driver, logger);
+
+    // Step 10: QuipPost — post tweet hàng ngày
+    logger.info('Running QuipPostTask...');
+    try {
+      const postResult = await new QuipPostTask().execute(driver, account, { logger, wallet, config });
+      results.post = postResult.data;
+      results.postSuccess = postResult.success;
+    } catch (e) {
+      logger.error(`QuipPostTask error: ${e.message}`);
+      results.postSuccess = false;
     }
 
-    // Step 6: Follow X account + Claim
-    const claimed = await this._followAndClaim(driver, logger);
-
-    // Step 7: Check in
-    const checkedIn = await this._checkin(driver, logger);
-
-    const pageSource = await driver.getPageSource();
-    const walletConnected = !pageSource.includes('>Connect Wallet<') && !pageSource.includes('>Connect<');
-    const xConnected = !pageSource.includes('Connect X');
-
-    logger.info(`Result: wallet=${walletConnected}, x=${xConnected}, claimed=${claimed}, checkedIn=${checkedIn}`);
-    return { success: claimed || checkedIn, data: { walletConnected, xConnected, claimed, checkedIn } };
+    const success = !!results.checkedIn || !!results.postSuccess;
+    logger.info(`Result: ref=${!!results.refLink}, locker=${results.lockerSigned?.signed}, follows=${results.followsDone}, checkedIn=${results.checkedIn}, post=${results.postSuccess}`);
+    return { success, data: results };
   }
 
-  // ==================== Connect Wallet ====================
+  // ==================== Referral Link (QuipRef) ====================
+
+  async _getRefLink(driver, logger, account, config) {
+    const refBtn = await this._findOptional(driver, By.xpath("//span[text()='Get My Referral Link']"), 5000);
+    if (!refBtn) {
+      logger.info('"Get My Referral Link" không tìm thấy — bỏ qua');
+      return null;
+    }
+
+    await driver.executeScript('arguments[0].click();', refBtn);
+    await sleep(3000);
+
+    const refLink = await driver.executeScript(`
+      const input = document.querySelector('div.relative.bg-ui-secondary input[readonly]');
+      return input ? input.value : null;
+    `);
+
+    if (!refLink) {
+      logger.warn('Referral link input không tìm thấy trong popup');
+      return null;
+    }
+
+    logger.info(`Ref link: ${refLink}`);
+    const dataStore = new DataStore(config);
+    dataStore.updateCell(account.profileName, 'link ref', refLink);
+
+    // Đóng popup
+    await driver.executeScript(`
+      const btns = [...document.querySelectorAll('button')];
+      const closeBtn = btns.find(b => b.textContent.trim() === 'Close' || b.getAttribute('aria-label') === 'Close');
+      if (closeBtn) { closeBtn.click(); return; }
+      document.querySelector('[data-testid="modal-close"]')?.click();
+    `);
+    await sleep(1000);
+
+    return refLink;
+  }
+
+  // ==================== Sign Locker (QuipLocker) ====================
+
+  async _signLocker(driver, logger, wallet, account) {
+    const email = account.email || '';
+
+    const signBtn = await this._findOptional(driver, By.xpath('//a[@label="Sign Inscription"]'), 8000);
+    if (!signBtn) {
+      logger.info('"Sign Inscription" không tìm thấy — bỏ qua locker');
+      return { skipped: true };
+    }
+
+    logger.info('Clicking "Sign Inscription"...');
+    const handlesBefore = await driver.getAllWindowHandles();
+    await driver.executeScript('arguments[0].click();', signBtn);
+    await sleep(5000);
+
+    const allHandles = await driver.getAllWindowHandles();
+    const lockerTab = allHandles.find(h => !handlesBefore.includes(h));
+    if (!lockerTab) {
+      logger.warn('Locker tab không mở được');
+      return { skipped: true };
+    }
+
+    await driver.switchTo().window(lockerTab);
+    await sleep(3000);
+
+    // Connect wallet nếu chưa
+    const connectBtn = await this._findOptional(driver, By.xpath('//button[contains(., "Connect Wallet")]'), 8000);
+    if (connectBtn) {
+      logger.info('Locker: Connect wallet...');
+      await driver.executeScript('arguments[0].click();', connectBtn);
+      await sleep(3000);
+
+      await this._clickDeepShadowBtn(driver, 'OKX Wallet');
+      await sleep(2000);
+      await this._clickDeepShadowBtn(driver, 'EVM Networks');
+      await sleep(2000);
+
+      await wallet.confirmTransaction(await driver.getAllWindowHandles());
+      await driver.switchTo().window(lockerTab);
+      await sleep(3000);
+    }
+
+    const desc = randomStr(10 + Math.floor(Math.random() * 3));
+
+    // Nếu "Sign and Inscribe" đã hiện → bỏ qua form
+    const signBtnEarly = await this._findOptional(driver, By.xpath('//button[contains(., "Sign and Inscribe the Genesis Block")]'), 4000);
+    if (!signBtnEarly) {
+      logger.info(`Locker: điền email="${email}" desc="${desc}"`);
+      await this._waitForEmailInput(driver, 15000);
+      await this._fillInput(driver, 'email', email);
+      await sleep(500);
+      await this._fillInput(driver, 'desc', desc);
+      await sleep(1000);
+
+      const inscribeNoSignBtn = await this._findOptional(driver,
+        By.xpath('//button[@type="submit" and contains(., "Inscribe the Genesis Block Without Signing")]'), 15000);
+      if (!inscribeNoSignBtn) {
+        logger.warn('Locker: "Inscribe Without Signing" không tìm thấy');
+        await this._closeExtraTabs(driver, wallet.mainHandle);
+        return { skipped: true, reason: 'Inscribe Without Signing not found' };
+      }
+      await driver.executeScript('arguments[0].click();', inscribeNoSignBtn);
+      logger.info('Locker: Clicked "Inscribe Without Signing"');
+    }
+
+    // Sign and Inscribe với retry
+    let signed = false;
+    for (let attempt = 1; attempt <= 3 && !signed; attempt++) {
+      if (attempt > 1) {
+        logger.info(`Locker: F5 reload (attempt ${attempt})...`);
+        await driver.navigate().refresh();
+        await sleep(4000);
+      }
+
+      const signBtn2 = await this._findOptional(driver, By.xpath('//button[contains(., "Sign and Inscribe the Genesis Block")]'), 10000);
+      if (!signBtn2) { logger.warn(`Locker attempt ${attempt}: "Sign and Inscribe" không tìm thấy`); continue; }
+
+      await driver.executeScript('arguments[0].click();', signBtn2);
+      logger.info(`Locker attempt ${attempt}: Clicked "Sign and Inscribe"`);
+      await sleep(3000);
+
+      await wallet.confirmTransaction(await driver.getAllWindowHandles());
+      await driver.switchTo().window(lockerTab);
+
+      const signedEl = await this._findOptional(driver,
+        By.xpath('//div[contains(@class,"flex") and contains(normalize-space(.),"Signed") and .//*[local-name()="svg"]]'), 12000);
+      if (signedEl) {
+        logger.info('Locker: Signed!');
+        signed = true;
+      }
+    }
+
+    await this._closeExtraTabs(driver, wallet.mainHandle);
+    return { signed, email, desc };
+  }
+
+  // ==================== Connect Wallet (main Quip) ====================
 
   async _connectWallet(driver, logger, wallet, walletPassword, walletType = 'metamask') {
     logger.info(`Connecting wallet (${walletType})...`);
 
-    // Click Connect Wallet via JS
     const clicked = await driver.executeScript(`
       const els = document.querySelectorAll('*');
       for (const el of els) {
@@ -105,198 +277,278 @@ export default class QuipNetworkTask extends BaseTask {
       }
       return false;
     `);
-    if (!clicked) {
-      logger.warn('Connect Wallet button not found');
-      return;
-    }
+    if (!clicked) { logger.warn('Connect Wallet button not found'); return; }
     await sleep(3000);
 
-    // Click "Connect with Ethereum"
     logger.info('Clicking Connect with Ethereum...');
     let ethBtn = await this._findOptional(driver, LOCATORS.connectWithEthereum, 5000);
     if (!ethBtn) ethBtn = await this._findOptional(driver, LOCATORS.connectWithEthereumFallback, 3000);
-    if (ethBtn) {
-      await driver.executeScript('arguments[0].click();', ethBtn);
-      await sleep(3000);
-    }
+    if (ethBtn) { await driver.executeScript('arguments[0].click();', ethBtn); await sleep(3000); }
 
-    // Click wallet option in Dynamic.xyz modal (MetaMask or OKX)
     logger.info(`Selecting ${walletType} in modal...`);
     await sleep(2000);
-    const walletClicked = await this._clickWalletInModal(driver, walletType);
+    if (!await this._clickWalletInModal(driver, walletType)) { logger.warn(`${walletType} not found in modal`); return; }
 
-    if (walletClicked) {
-      logger.info(`Clicked ${walletType}`);
-      await sleep(5000);
+    logger.info(`Clicked ${walletType}`);
+    await sleep(5000);
+    await this._handleWalletPopup(driver, logger, wallet, 'connect');
 
-      // Handle wallet connect popup (1st popup)
-      await this._handleWalletPopup(driver, logger, wallet, 'connect');
-
-      // Switch back to main and click "Log In" button
-      await wallet.switchToMain();
-      await sleep(3000);
-      logger.info('Clicking Log In button...');
-      const logInClicked = await driver.executeScript(`
-        const btns = document.querySelectorAll('button');
-        for (const btn of btns) {
-          if (btn.textContent.trim() === 'Log In') { btn.click(); return true; }
-        }
-        return false;
-      `);
-      if (logInClicked) {
-        logger.info('Clicked Log In');
-      } else {
-        logger.warn('Log In button not found');
-      }
-      await sleep(5000);
-
-      // Handle sign message popup (2nd popup — needs 2 confirms)
-      await this._handleWalletPopup(driver, logger, wallet, 'sign-1');
-      await sleep(3000);
-      await this._handleWalletPopup(driver, logger, wallet, 'sign-2');
-
-      // // Reload after confirming OKX popup
-      // logger.info('Reloading page after OKX confirm...');
-      // await driver.navigate().refresh();
-      // await sleep(5000);
-    } else {
-      logger.warn(`${walletType} button not found in modal`);
-    }
-
-    // // Verify
-    // await driver.navigate().refresh();
-    // await sleep(5000);
-    // const connected = !(await this._hasConnectButton(driver));
-    // if (connected) {
-    //   logger.info('Wallet connected!');
-    // } else {
-    //   logger.warn('Wallet connect may have failed');
-    // }
-  }
-
-  // ==================== Connect X (Twitter) ====================
-
-  async _connectX(driver, logger) {
-    // Check if "Connect X" button exists
-    const connectXBtn = await this._findOptional(driver, LOCATORS.connectXButton, 5000);
-    if (!connectXBtn) {
-      logger.info('Connect X button not found — X may already be connected or wallet not connected');
-      return;
-    }
-
-    logger.info('Clicking Connect X...');
-    // Use JS click + also try finding by text (button may not match standard selector)
-    let xClicked = await driver.executeScript(`
+    await wallet.switchToMain();
+    await sleep(3000);
+    const logInClicked = await driver.executeScript(`
       const btns = document.querySelectorAll('button');
       for (const btn of btns) {
-        if (btn.textContent.trim() === 'Connect X') { btn.click(); return true; }
+        if (btn.textContent.trim() === 'Log In') { btn.click(); return true; }
       }
-      const els = document.querySelectorAll('*');
-      for (const el of els) {
-        if (el.textContent.trim() === 'Connect X' && el.children.length === 0) {
-          el.click(); return true;
+      return false;
+    `);
+    if (!logInClicked) logger.warn('Log In button not found');
+    await sleep(5000);
+
+    await this._handleWalletPopup(driver, logger, wallet, 'sign-1');
+    await sleep(3000);
+    await this._handleWalletPopup(driver, logger, wallet, 'sign-2');
+  }
+
+  // ==================== Inscribe & Share ====================
+
+  async _inscribeAndShare(driver, logger, wallet, quipUrl) {
+    const INSCRIBE_URL = 'https://account.quip.network/inscribe';
+    const mainHandle = wallet.mainHandle;
+
+    const inscribeQuestBtn = await this._findOptional(
+      driver,
+      By.xpath('//*[self::button or self::a][contains(., "Inscribe") and contains(., "Share")] | //*[contains(text(),"Inscribe & Share")]'),
+      5000
+    );
+    if (!inscribeQuestBtn) {
+      logger.info('"Inscribe & Share" không tìm thấy — bỏ qua');
+      return { skipped: true };
+    }
+
+    logger.info('Clicking "Inscribe & Share"...');
+    const handlesBefore = await driver.getAllWindowHandles();
+    await driver.executeScript('arguments[0].click();', inscribeQuestBtn);
+    await sleep(5000);
+
+    const allHandles = await driver.getAllWindowHandles();
+    const newTab = allHandles.find(h => !handlesBefore.includes(h));
+    if (newTab) {
+      await driver.switchTo().window(newTab);
+      await sleep(3000);
+    } else {
+      const curUrl = await driver.getCurrentUrl();
+      if (!curUrl.includes('quip.network/inscribe')) {
+        await driver.get(INSCRIBE_URL);
+        await sleep(4000);
+      }
+    }
+
+    // Connect wallet nếu chưa
+    const connectWalletBtn = await this._findOptional(driver, By.xpath('//button[contains(., "Connect Wallet")]'), 5000);
+    if (connectWalletBtn) {
+      logger.info('Inscribe: Connect wallet...');
+      await driver.executeScript('arguments[0].click();', connectWalletBtn);
+      await sleep(3000);
+      await this._clickWalletInModal(driver, 'okx');
+      await sleep(3000);
+      await wallet.confirmTransaction(await driver.getAllWindowHandles());
+      const inscribeHandle = newTab || await driver.getWindowHandle();
+      await driver.switchTo().window(inscribeHandle);
+      await sleep(3000);
+    }
+
+    // Share button: <a href="https://x.com/intent/tweet?...">Share</a>
+    const shareBtn = await this._findOptional(driver, By.xpath('//a[contains(@href,"x.com/intent/tweet")]'), 8000);
+    if (!shareBtn) {
+      logger.warn('Share button không tìm thấy trên inscribe page');
+      await this._closeExtraTabs(driver, mainHandle);
+      return { skipped: true, reason: 'Share button not found' };
+    }
+
+    logger.info('Clicking Share...');
+    const handlesBeforeShare = await driver.getAllWindowHandles();
+    await driver.executeScript('arguments[0].click();', shareBtn);
+    await sleep(4000);
+
+    const handlesAfterShare = await driver.getAllWindowHandles();
+    const xTab = handlesAfterShare.find(h => !handlesBeforeShare.includes(h));
+    if (xTab) { await driver.switchTo().window(xTab); await sleep(3000); }
+
+    const xUrl = await driver.getCurrentUrl();
+    if (!xUrl.includes('x.com') && !xUrl.includes('twitter.com')) {
+      logger.warn(`Share không mở X (URL: ${xUrl})`);
+      await this._closeExtraTabs(driver, mainHandle);
+      return { skipped: true, reason: 'Share did not open X' };
+    }
+
+    // Kiểm tra X đã login chưa
+    await sleep(2000);
+    const hasCompose = await driver.executeScript(`
+      return !!(document.querySelector('[data-testid="tweetTextarea_0"]') ||
+                document.querySelector('[data-testid="tweetButton"]') ||
+                document.querySelector('[data-testid="tweetButtonInline"]'));
+    `);
+    if (!hasCompose) {
+      logger.warn('[X] X chưa đăng nhập — không thể post inscription tweet');
+      await this._closeExtraTabs(driver, mainHandle);
+      return { skipped: true, reason: 'X not logged in' };
+    }
+
+    // Post tweet (pre-filled sẵn)
+    const posted = await driver.executeScript(`
+      const btn = document.querySelector('[data-testid="tweetButtonInline"], [data-testid="tweetButton"]');
+      if (btn && !btn.disabled) { btn.click(); return true; }
+      return false;
+    `);
+
+    let tweetLink = null;
+    if (posted) {
+      logger.info('Đã post inscription tweet');
+      await sleep(5000);
+      tweetLink = await driver.executeScript(`
+        const articles = document.querySelectorAll('article[data-testid="tweet"]');
+        if (!articles.length) return null;
+        const a = articles[0].querySelector('a[href*="/status/"] time')?.closest('a')
+                || articles[0].querySelector('a[href*="/status/"]');
+        return a ? a.href : null;
+      `);
+      if (tweetLink) logger.info(`Inscription tweet: ${tweetLink}`);
+    }
+
+    await this._closeExtraTabs(driver, mainHandle);
+    wallet.mainHandle = mainHandle;
+
+    if (!tweetLink) return { done: false, reason: 'tweet link not found' };
+
+    // Submit tweet link trên Quip
+    await driver.get(quipUrl);
+    await sleep(4000);
+    wallet.mainHandle = await driver.getWindowHandle();
+
+    const submitClicked = await driver.executeScript(`
+      const btns = document.querySelectorAll('button');
+      for (const btn of btns) {
+        if (!btn.textContent.includes('Submit')) continue;
+        let el = btn.parentElement;
+        for (let i = 0; i < 6 && el; i++, el = el.parentElement) {
+          if (el.innerText && (el.innerText.includes('Inscribe') || el.innerText.includes('Share'))) {
+            btn.click(); return true;
+          }
         }
       }
       return false;
     `);
-    if (!xClicked) {
-      await driver.executeScript('arguments[0].click();', connectXBtn);
-    }
-    await sleep(5000);
-
-    // Should redirect to x.com/i/oauth2/authorize
-    const currentUrl = await driver.getCurrentUrl();
-    if (currentUrl.includes('x.com') || currentUrl.includes('twitter.com')) {
-      logger.info('Redirected to X OAuth page');
-
-      // Click "Authorize app"
-      const authorizeBtn = await this._findOptional(driver, LOCATORS.authorizeAppButton, 10000);
-      if (authorizeBtn) {
-        await driver.executeScript('arguments[0].click();', authorizeBtn);
-        logger.info('Clicked Authorize app — X connecting...');
-        await sleep(8000);
-
-        // Should redirect back to Quip
-        const newUrl = await driver.getCurrentUrl();
-        if (newUrl.includes('quip.network')) {
-          logger.info('Redirected back to Quip — X connected!');
-        } else {
-          logger.info(`Current URL: ${newUrl}`);
-        }
-      } else {
-        // User may not be logged in on X
-        logger.warn('Authorize button not found — user may not be logged in on X');
-      }
-    } else {
-      logger.info(`Not redirected to X. Current URL: ${currentUrl}`);
-    }
-  }
-
-  // ==================== Follow X + Claim ====================
-
-  async _followAndClaim(driver, logger) {
-    // Click "Go to Account" link
-    logger.info('Clicking Go to Account...');
-    const goToBtn = await this._findOptional(driver, LOCATORS.goToAccountLink, 5000);
-    if (!goToBtn) {
-      logger.info('Go to Account button not found — skipping follow & claim');
-      return false;
+    if (!submitClicked) {
+      logger.warn('Submit button cho Inscribe & Share không tìm thấy');
+      return { done: false, tweetLink };
     }
 
-    // Save main tab handle before clicking
-    const mainHandle = await driver.getWindowHandle();
-    await driver.executeScript('arguments[0].click();', goToBtn);
-    await sleep(5000);
-
-    // Switch to the new X tab
-    const allHandles = await driver.getAllWindowHandles();
-    const xTab = allHandles.find(h => h !== mainHandle);
-    if (!xTab) {
-      logger.warn('X tab not opened');
-      return;
-    }
-
-    await driver.switchTo().window(xTab);
-    const xUrl = await driver.getCurrentUrl();
-    logger.info(`Switched to X tab: ${xUrl}`);
-
-    // Wait for Follow button and click
-    const followBtn = await this._findOptional(driver, LOCATORS.followButton, 10000);
-    if (followBtn) {
-      await driver.executeScript('arguments[0].click();', followBtn);
-      logger.info('Clicked Follow');
-      await sleep(3000);
-    } else {
-      logger.warn('Follow button not found — may already be following');
-    }
-
-    // Close X tab and switch back to main
-    await driver.close();
-    await driver.switchTo().window(mainHandle);
-    logger.info('Closed X tab, back to main');
     await sleep(3000);
+    const input = await this._findOptional(driver, By.id('contentUrl'), 8000);
+    if (input) {
+      await driver.executeScript('arguments[0].scrollIntoView({block:"center"});', input);
+      await input.click();
+      await sleep(300);
+      await input.clear();
+      await input.sendKeys(tweetLink);
+      await sleep(2000);
+    }
 
-    // Click Claim button
-    logger.info('Clicking Claim...');
-    const claimBtn = await this._findOptional(driver, LOCATORS.claimButton, 5000);
+    const claimBtn = await this._findOptional(driver, LOCATORS.claimButton, 8000);
     if (claimBtn) {
       await driver.executeScript('arguments[0].click();', claimBtn);
-      logger.info('Clicked Claim');
+      logger.info('Clicked Claim cho Inscribe & Share');
+      await sleep(5000);
+    }
+
+    return { done: true, tweetLink };
+  }
+
+  // ==================== Follow Quests ====================
+
+  async _doAllFollowQuests(driver, logger, quipUrl) {
+    let total = 0;
+
+    for (let i = 0; i < 10; i++) {
+      const links = await driver.findElements(LOCATORS.goToAccountLink);
+      if (!links.length) { logger.info('Không còn "Go to Account" link nào'); break; }
+
+      logger.info(`Follow quest ${i + 1}: tìm thấy ${links.length} link(s)`);
+      const prevCount = links.length;
+      const done = await this._doOneFollowQuest(driver, logger);
+
+      await driver.get(quipUrl);
       await sleep(3000);
 
-      // Check for "Great job!" success message
-      const greatJob = await this._findOptional(driver, By.xpath('//*[contains(text(),"Great job")]'), 10000);
-      if (greatJob) {
-        logger.info('Great job! — Claim successful');
-        return true;
+      if (!done) {
+        const linksAfter = await driver.findElements(LOCATORS.goToAccountLink);
+        if (linksAfter.length >= prevCount) { logger.warn('Follow quests: count không giảm — dừng'); break; }
       } else {
-        logger.warn('Great job! message not found after claim');
-        return false;
+        total++;
       }
-    } else {
-      logger.warn('Claim button not found');
+    }
+
+    logger.info(`Hoàn thành ${total} follow quest(s)`);
+    return total;
+  }
+
+  async _doOneFollowQuest(driver, logger) {
+    const link = await this._findOptional(driver, LOCATORS.goToAccountLink, 3000);
+    if (!link) return false;
+
+    const mainHandle = await driver.getWindowHandle();
+    const handlesBefore = await driver.getAllWindowHandles();
+    await driver.executeScript('arguments[0].click();', link);
+    await sleep(4000);
+
+    const xTab = (await driver.getAllWindowHandles()).find(h => !handlesBefore.includes(h));
+    if (!xTab) { logger.warn('Follow quest: X tab không mở được'); return false; }
+
+    await driver.switchTo().window(xTab);
+    logger.info(`Follow quest X URL: ${await driver.getCurrentUrl()}`);
+    await sleep(3000);
+
+    const pageText = await driver.executeScript('return document.body.innerText || ""');
+    if (pageText.toLowerCase().includes('account has been suspended')) {
+      logger.warn('[X] Tài khoản bị suspend — đang đăng xuất');
+      await driver.close();
+      await driver.switchTo().window(mainHandle);
+      await this._logoutFromX(driver, logger);
       return false;
     }
+
+    const followBtn = await this._findOptional(driver, LOCATORS.followButton, 8000);
+    if (followBtn) {
+      await driver.executeScript('arguments[0].click();', followBtn);
+      logger.info('Follow quest: Clicked Follow');
+      await sleep(3000);
+    } else {
+      logger.info('Follow quest: đã follow rồi');
+    }
+
+    await driver.close();
+    await driver.switchTo().window(mainHandle);
+    await sleep(2000);
+
+    let claimBtn = null;
+    for (let attempt = 0; attempt < 2 && !claimBtn; attempt++) {
+      if (attempt > 0) { await driver.executeScript('window.scrollBy(0, 300)'); await sleep(1000); }
+      claimBtn = await this._findOptional(driver, LOCATORS.claimButton, 5000);
+    }
+
+    if (claimBtn) {
+      await driver.executeScript('arguments[0].scrollIntoView({block:"center"});', claimBtn);
+      await driver.executeScript('arguments[0].click();', claimBtn);
+      logger.info('Follow quest: Clicked Claim');
+      await sleep(5000);
+      const greatJob = await this._findOptional(driver, By.xpath('//*[contains(text(),"Great job")]'), 5000);
+      if (greatJob) logger.info('Follow quest: Claim thành công!');
+    } else {
+      logger.info('Follow quest: Không tìm thấy Claim button');
+    }
+
+    return true;
   }
 
   // ==================== Check In ====================
@@ -305,43 +557,118 @@ export default class QuipNetworkTask extends BaseTask {
     logger.info('Looking for Check in button...');
     const checkInBtn = await this._findOptional(driver, By.xpath("//*[text()='Check in']"), 10000);
     if (!checkInBtn) {
-      logger.info('Check in button not found — may have already checked in today');
+      logger.info('Check in button not found — đã check in rồi hoặc chưa unlock');
       return false;
     }
-
     await driver.executeScript('arguments[0].click();', checkInBtn);
-    logger.info('Clicked Check in, waiting for result...');
+    logger.info('Clicked Check in...');
 
     const success = await this._findOptional(driver, By.xpath("//*[text()='Check-In Succeeded!']"), 15000);
-    if (success) {
-      logger.info('Check-In Succeeded!');
-      return true;
-    }
-
-    logger.warn('Check-In Succeeded! message not found');
+    if (success) { logger.info('Check-In Succeeded!'); return true; }
+    logger.warn('Check-In Succeeded! không xuất hiện');
     return false;
   }
 
-  // ==================== Helpers ====================
+  // ==================== Logout X ====================
+
+  async _logoutFromX(driver, logger) {
+    await driver.get('https://x.com/logout');
+    await sleep(3000);
+    const logoutBtn = await this._findOptional(driver, By.xpath('//span[text()="Log out"]'), 5000);
+    if (logoutBtn) {
+      await driver.executeScript('arguments[0].click();', logoutBtn);
+      logger.info('[X] Đã đăng xuất');
+      await sleep(3000);
+    } else {
+      logger.warn('[X] Không tìm thấy nút Log out');
+    }
+  }
+
+  // ==================== QuipLocker Helpers ====================
+
+  async _clickDeepShadowBtn(driver, text) {
+    return driver.executeScript(`
+      ${FIND_BTN_IN_SHADOW}
+      const btn = findBtn(arguments[0], document);
+      if (btn) { btn.click(); return true; }
+      return false;
+    `, text);
+  }
+
+  async _waitForEmailInput(driver, timeout = 15000) {
+    const interval = 500;
+    let elapsed = 0;
+    while (elapsed < timeout) {
+      const found = await driver.executeScript(
+        `return !!document.querySelector('input[type="email"], input[placeholder*="email" i], input[name*="email" i]');`
+      );
+      if (found) return true;
+      await sleep(interval);
+      elapsed += interval;
+    }
+    return false;
+  }
+
+  async _fillInput(driver, type, value) {
+    if (type === 'email') {
+      return driver.executeScript(`
+        const inp = document.querySelector('input[type="email"], input[placeholder*="email" i], input[name*="email" i]');
+        if (!inp) return false;
+        inp.focus(); inp.value = '';
+        document.execCommand('insertText', false, arguments[0]);
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      `, value);
+    }
+    return driver.executeScript(`
+      const inputs = [...document.querySelectorAll('textarea, input[type="text"]')];
+      for (const inp of inputs) {
+        const ph = (inp.placeholder || '').toLowerCase();
+        const nm = (inp.name || '').toLowerCase();
+        if (ph.includes('desc') || nm.includes('desc') || ph.includes('message') || nm.includes('message')) {
+          inp.focus(); inp.value = '';
+          document.execCommand('insertText', false, arguments[0]);
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
+        }
+      }
+      const fallback = document.querySelector('textarea, input[type="text"]');
+      if (fallback) {
+        fallback.focus(); fallback.value = '';
+        document.execCommand('insertText', false, arguments[0]);
+        fallback.dispatchEvent(new Event('input', { bubbles: true }));
+        fallback.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      }
+      return false;
+    `, value);
+  }
+
+  // ==================== Common Helpers ====================
+
+  async _closeExtraTabs(driver, mainHandle) {
+    const handles = await driver.getAllWindowHandles();
+    for (const h of handles) {
+      if (h === mainHandle) continue;
+      try { await driver.switchTo().window(h); await driver.close(); } catch {}
+    }
+    await driver.switchTo().window(mainHandle);
+  }
 
   async _handleWalletPopup(driver, logger, wallet, label = 'popup') {
-    const handlesBefore = [wallet.mainHandle];
     const allHandles = await driver.getAllWindowHandles();
-    // Check if there's a new popup window beyond the main tab
     const newHandles = allHandles.filter(h => h !== wallet.mainHandle);
-    if (newHandles.length === 0) {
-      logger.info(`No ${label} popup found`);
-      return false;
-    }
-
-    logger.info(`${label} popup detected (${newHandles.length} extra windows)`);
+    if (!newHandles.length) { logger.info(`No ${label} popup`); return false; }
+    logger.info(`${label} popup detected`);
     try {
-      await wallet.confirmTransaction(handlesBefore);
+      await wallet.confirmTransaction([wallet.mainHandle]);
       await wallet.switchToMain();
       logger.info(`${label} popup handled`);
       return true;
     } catch (e) {
-      logger.warn(`${label} popup handling failed: ${e.message}`);
+      logger.warn(`${label} popup failed: ${e.message}`);
       await wallet.switchToMain();
       return false;
     }
@@ -359,22 +686,16 @@ export default class QuipNetworkTask extends BaseTask {
   }
 
   async _clickWalletInModal(driver, walletType = 'metamask') {
-    const walletNames = {
-      metamask: ['MetaMask', 'metamask'],
-      okx: ['OKX', 'okx', 'OKX Wallet'],
-    };
+    const walletNames = { metamask: ['MetaMask', 'metamask'], okx: ['OKX', 'okx', 'OKX Wallet'] };
     const keywords = walletNames[walletType] || walletNames.metamask;
     const altKeyword = walletType;
 
-    // Try shadow DOM first (Dynamic.xyz renders wallet list in shadow DOM)
     let clicked = await driver.executeScript(`
       const keywords = ${JSON.stringify(keywords)};
       for (const host of document.querySelectorAll('*')) {
         if (host.shadowRoot) {
           for (const btn of host.shadowRoot.querySelectorAll('button')) {
-            for (const kw of keywords) {
-              if (btn.textContent.includes(kw)) { btn.click(); return true; }
-            }
+            for (const kw of keywords) { if (btn.textContent.includes(kw)) { btn.click(); return true; } }
           }
         }
       }
@@ -382,22 +703,16 @@ export default class QuipNetworkTask extends BaseTask {
     `);
     if (clicked) return true;
 
-    // Try main document buttons
     clicked = await driver.executeScript(`
       const keywords = ${JSON.stringify(keywords)};
-      const btns = document.querySelectorAll('button');
-      for (const btn of btns) {
-        for (const kw of keywords) {
-          if (btn.textContent.includes(kw)) { btn.click(); return true; }
-        }
+      for (const btn of document.querySelectorAll('button')) {
+        for (const kw of keywords) { if (btn.textContent.includes(kw)) { btn.click(); return true; } }
       }
       return false;
     `);
     if (clicked) return true;
 
-    // Try iframes
-    const iframes = await driver.findElements(By.tagName('iframe'));
-    for (const iframe of iframes) {
+    for (const iframe of await driver.findElements(By.tagName('iframe'))) {
       try {
         await driver.switchTo().frame(iframe);
         for (const kw of keywords) {
@@ -412,22 +727,13 @@ export default class QuipNetworkTask extends BaseTask {
       } catch { try { await driver.switchTo().defaultContent(); } catch {} }
     }
 
-    // Try img alt attribute (shadow DOM included)
     clicked = await driver.executeScript(`
-      // Main DOM
       let imgs = document.querySelectorAll('img[alt*="${altKeyword}" i]');
-      for (const img of imgs) {
-        const btn = img.closest('button') || img.parentElement;
-        if (btn) { btn.click(); return true; }
-      }
-      // Shadow DOM
+      for (const img of imgs) { const btn = img.closest('button') || img.parentElement; if (btn) { btn.click(); return true; } }
       for (const host of document.querySelectorAll('*')) {
         if (host.shadowRoot) {
           imgs = host.shadowRoot.querySelectorAll('img[alt*="${altKeyword}" i]');
-          for (const img of imgs) {
-            const btn = img.closest('button') || img.parentElement;
-            if (btn) { btn.click(); return true; }
-          }
+          for (const img of imgs) { const btn = img.closest('button') || img.parentElement; if (btn) { btn.click(); return true; } }
         }
       }
       return false;
